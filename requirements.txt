@@ -5,3 +5,10 @@ pydantic>=2.0.0
 sqlparse>=0.5.0
 python-multipart>=0.0.9
 pytest>=8.0.0
+
+# AI processing layer
+langgraph>=0.2.0
+langchain-core>=0.2.0
+langchain-groq>=0.1.0          # real Groq LLM calls  — model: llama-3.1-8b-instant
+typing-extensions>=4.9.0       # TypedDict backports for Python <3.12
+python-dotenv>=1.0.0           # .env file loading for GROQ_API_KEY
