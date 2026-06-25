@@ -26,7 +26,7 @@ def _analyze_one(content: bytes | str, filename: str) -> dict:
         if isinstance(content, str):
             content = content.encode("utf-8")
         return run_csv_pipeline(content, filename=filename)
-    if lower.endswith(".sql") or lower.endswith(".ddl"):
+    if lower.endswith(".sql") or lower.endswith(".ddl") or lower.endswith(".psql"):
         text = content if isinstance(content, str) else content.decode("utf-8")
         return run_ddl_pipeline(text, filename=filename)
     return {

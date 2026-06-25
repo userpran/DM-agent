@@ -4,7 +4,7 @@ import io
 
 def _rows_for_profiling(df: pd.DataFrame) -> list:
     """All data rows as JSON-safe dicts (NaN → None) for the profiling layer."""
-    return df.where(pd.notna(df), None).to_dict(orient="records")
+    return df.astype(object).where(pd.notna(df), None).to_dict(orient="records")
 
 
 def parse_csv(content: bytes) -> dict:

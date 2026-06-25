@@ -58,16 +58,24 @@ logger = get_logger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# LLM client accessor — delegates entirely to groq_client
+# LLM client accessor — module-level singleton (created once per process)
 # ---------------------------------------------------------------------------
+
+_LLM_CLIENT = None  # initialised lazily on first call
+
 
 def _get_llm():
     """
     Return the configured LLM client (real ChatGroq or stub).
+    Cached as a module-level singleton so .env is read and ChatGroq is
+    constructed only once per process, not once per node invocation.
     All retry/timeout/key-loading logic lives in groq_client.py.
     """
-    from ai_processing.groq_client import get_groq_client
-    return get_groq_client()
+    global _LLM_CLIENT
+    if _LLM_CLIENT is None:
+        from ai_processing.groq_client import get_groq_client
+        _LLM_CLIENT = get_groq_client()
+    return _LLM_CLIENT
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +117,114 @@ def _build_table_summaries(profiling_outputs: List[dict]) -> str:
                 f"    - {col:<30} type={dtype:<12} "
                 f"null={null_pct:.1f}%  pk={is_pk}  samples={samples}"
             )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _is_key_column(col_name: str, is_pk: bool, pk_candidates: List[str], table_name: str, mapping_metadata: Optional[List[dict]] = None) -> bool:
+    """Check if a column is relevant to primary keys, foreign keys, or relationship joins."""
+    col_lower = col_name.lower()
+    if is_pk or col_name in pk_candidates:
+        return True
+    # Look for id/key endings and standalone id/key
+    if col_lower == "id" or col_lower == "key" or col_lower.endswith("_id") or col_lower.endswith("_key") or col_lower.endswith("id") or col_lower.endswith("key"):
+        return True
+    if mapping_metadata:
+        for mm in mapping_metadata:
+            for j in mm.get("joins", []):
+                ltable = j.get("left_table_real") or j.get("left_table")
+                rtable = j.get("right_table_real") or j.get("right_table")
+                lcol = j.get("left_column")
+                rcol = j.get("right_column")
+                if (ltable == table_name and lcol == col_name) or (rtable == table_name and rcol == col_name):
+                    return True
+            for entry in mm.get("column_lineage", []):
+                src_tbl = entry.get("source_table_real") or entry.get("source_table")
+                src_col = entry.get("source_column")
+                tgt_col = entry.get("target_column")
+                if (src_tbl == table_name and src_col == col_name) or tgt_col == col_name:
+                    return True
+    return False
+
+
+def _build_compact_table_summaries(profiling_outputs: List[dict]) -> str:
+    """
+    Render profiling outputs into an extremely compact, LLM-readable text block.
+    Omit null rates and sample values, showing only comma-separated column names/types
+    to preserve metadata while drastically saving tokens.
+    """
+    if not profiling_outputs:
+        return "No profiling data available."
+
+    lines: List[str] = []
+    for po in profiling_outputs:
+        table = po.get("table_name", "unknown")
+        summary = po.get("table_summary", {})
+        profiles = po.get("column_profiles", [])
+
+        lines.append(f"### Table: {table}")
+        lines.append(f"  Rows: {summary.get('row_count', 'N/A')}  |  "
+                     f"Columns: {summary.get('column_count', len(profiles))}  |  "
+                     f"Schema-only: {summary.get('schema_only', False)}")
+        lines.append(f"  PK candidates : {summary.get('pk_candidates', [])}")
+        
+        col_list = []
+        for cp in profiles:
+            col = cp.get("column_name", "?")
+            dtype = cp.get("inferred_data_type", "?")
+            col_list.append(f"{col} ({dtype})")
+            
+        lines.append(f"  Columns: {', '.join(col_list)}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def _build_table_summaries_with_keys(profiling_outputs: List[dict], mapping_metadata: Optional[List[dict]] = None) -> str:
+    """
+    Render profiling outputs with full details only for key/join columns, and a compact
+    list for other columns. This targets relationship mapping node context optimization.
+    """
+    if not profiling_outputs:
+        return "No profiling data available."
+
+    lines: List[str] = []
+    for po in profiling_outputs:
+        table = po.get("table_name", "unknown")
+        summary = po.get("table_summary", {})
+        profiles = po.get("column_profiles", [])
+        pk_candidates = summary.get("pk_candidates", [])
+
+        lines.append(f"### Table: {table}")
+        lines.append(f"  Rows: {summary.get('row_count', 'N/A')}  |  "
+                     f"Columns: {summary.get('column_count', len(profiles))}")
+        lines.append(f"  PK candidates : {pk_candidates}")
+        lines.append("  Key Column details:")
+
+        normal_cols = []
+        key_count = 0
+        for cp in profiles:
+            col = cp.get("column_name", "?")
+            dtype = cp.get("inferred_data_type", "?")
+            is_pk = cp.get("possible_primary_key", False)
+            null_pct = cp.get("null_percentage", 0.0)
+            samples = cp.get("sample_values", [])[:3]
+
+            if _is_key_column(col, is_pk, pk_candidates, table, mapping_metadata):
+                lines.append(
+                    f"    - {col:<30} type={dtype:<12} "
+                    f"null={null_pct:.1f}%  pk={is_pk}  samples={samples}"
+                )
+                key_count += 1
+            else:
+                normal_cols.append(f"{col} ({dtype})")
+        
+        if key_count == 0:
+            lines.append("    (No explicit key columns found)")
+            
+        if normal_cols:
+            lines.append(f"  Other Columns: {', '.join(normal_cols)}")
         lines.append("")
 
     return "\n".join(lines)
@@ -199,6 +315,72 @@ def _build_quality_signals(profiling_outputs: List[dict]) -> str:
     return "\n".join(signals) if signals else "No significant quality issues detected."
 
 
+def _build_mapping_lineage_summary(mapping_metadata: Optional[List[dict]]) -> str:
+    """
+    Render mapping query metadata (joins, column lineage, expressions) into a
+    compact, LLM-readable text block.  Returns a default message when no
+    mapping metadata is available.
+
+    This is the primary source of confirmed FK / join evidence for the
+    relationship_mapping_node and schema_reasoning_node.
+    """
+    if not mapping_metadata:
+        return "No mapping query provided — infer relationships from column names."
+
+    lines: List[str] = []
+    for mm in mapping_metadata:
+        fname = mm.get("filename", "mapping_query")
+        lines.append(f"### Mapping File: {fname}")
+
+        # ── JOIN conditions ───────────────────────────────────────────────
+        joins = mm.get("joins", [])
+        if joins:
+            lines.append("  JOIN conditions (ground-truth FK relationships):")
+            for j in joins:
+                jtype  = j.get("join_type", "JOIN")
+                ltable = j.get("left_table_real") or j.get("left_table", "?")
+                rtable = j.get("right_table_real") or j.get("right_table", "?")
+                cond   = j.get("join_condition", "?")
+                lcol   = j.get("left_column", "?")
+                rcol   = j.get("right_column", "?")
+                lines.append(
+                    f"    {jtype} JOIN  {ltable}.{lcol} = {rtable}.{rcol}  "
+                    f"(condition: {cond})"
+                )
+        else:
+            lines.append("  No JOIN conditions found.")
+
+        # ── Column lineage ────────────────────────────────────────────────
+        lineage = mm.get("column_lineage", [])
+        if lineage:
+            lines.append("  Column lineage (source -> target):")
+            for entry in lineage:
+                src_tbl = entry.get("source_table_real") or entry.get("source_table") or "?"
+                src_col = entry.get("source_column") or "(expression)"
+                tgt_col = entry.get("target_column", "?")
+                expr    = entry.get("expression")
+                if expr:
+                    lines.append(f"    EXPR  {expr[:80]}  -> {tgt_col}")
+                else:
+                    lines.append(f"    {src_tbl}.{src_col}  ->  {tgt_col}")
+        else:
+            lines.append("  No column lineage found.")
+
+        # ── Complex expressions ───────────────────────────────────────────
+        expressions = mm.get("expressions", [])
+        if expressions:
+            lines.append("  Complex expressions (COALESCE / CASE / functions):")
+            for ex in expressions:
+                etype = ex.get("expression_type", "EXPR")
+                alias = ex.get("alias", "?")
+                cols  = ex.get("involved_columns", [])
+                lines.append(f"    {etype}  alias={alias}  inputs={cols}")
+
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def _call_llm(
     llm: Any,
     user_prompt: str,
@@ -224,6 +406,15 @@ def _call_llm(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user",   "content": user_prompt},
         ]
+
+    # Calculate estimated tokens: 4 characters per token
+    total_chars = len(SYSTEM_PROMPT) + len(user_prompt)
+    estimated_tokens = total_chars // 4
+    logger.info(
+        f"=== [LLM Prompt Token Log] Node: {node_name} | "
+        f"System chars: {len(SYSTEM_PROMPT)} | User chars: {len(user_prompt)} | "
+        f"Total chars: {total_chars} | Est. Tokens: ~{estimated_tokens} ==="
+    )
 
     timeout = getattr(llm, "_dm_timeout", 30)
     return _groq_call_llm(
@@ -282,7 +473,7 @@ def entity_extraction_node(state: AIProcessingState) -> dict:
         return {"inferred_entities": [], "errors": state.get("errors", [])}
 
     # Build context strings
-    table_ctx = _build_table_summaries(profiling_outputs)
+    table_ctx = _build_compact_table_summaries(profiling_outputs)
     match_ctx = _build_schema_match_summary(schema_matches)
 
     # Format prompt
@@ -341,8 +532,12 @@ def relationship_mapping_node(state: AIProcessingState) -> dict:
     """
     LangGraph node — Stage 2.
 
-    Reads  : inferred_entities, profiling_outputs
+    Reads  : inferred_entities, profiling_outputs, mapping_metadata
     Writes : inferred_relationships
+
+    Uses confirmed JOIN conditions from mapping_metadata (when present)
+    as ground-truth FK evidence.  Falls back to column-name pattern
+    matching when no mapping query was supplied.
     """
     NODE = "relationship_mapping_node"
     logger.info(f"  [{NODE}] starting")
@@ -350,6 +545,7 @@ def relationship_mapping_node(state: AIProcessingState) -> dict:
 
     entities: List[InferredEntity] = state.get("inferred_entities", [])
     profiling_outputs: List[dict] = state.get("profiling_outputs", [])
+    mapping_metadata: Optional[List[dict]] = state.get("mapping_metadata")
 
     if not entities:
         msg = "No inferred_entities in state — skipping relationship mapping"
@@ -358,13 +554,22 @@ def relationship_mapping_node(state: AIProcessingState) -> dict:
         return {"inferred_relationships": [], "errors": state.get("errors", [])}
 
     # Build context strings
-    entity_ctx = _build_entities_summary(entities)
-    column_ctx = _build_table_summaries(profiling_outputs)  # reuse full column detail
+    entity_ctx   = _build_entities_summary(entities)
+    column_ctx   = _build_table_summaries_with_keys(profiling_outputs, mapping_metadata)
+    lineage_ctx  = _build_mapping_lineage_summary(mapping_metadata)
+
+    if mapping_metadata:
+        logger.info(
+            f"  [{NODE}] mapping_metadata available: "
+            f"{len(mapping_metadata)} file(s)  "
+            f"joins={sum(len(m.get('joins', [])) for m in mapping_metadata)}"
+        )
 
     # Format prompt
     prompt = format_relationship_mapping_prompt(
         entities_summary=entity_ctx,
         column_details=column_ctx,
+        join_lineage_context=lineage_ctx,
     )
     logger.info(f"  [{NODE}] prompt built  ({len(prompt)} chars)")
 
@@ -424,8 +629,12 @@ def schema_reasoning_node(state: AIProcessingState) -> dict:
       - business_meaning  (domain label, summary, quality flags, recommendations)
 
     Reads  : inferred_entities, inferred_relationships, profiling_outputs,
-             schema_matches
+             schema_matches, mapping_metadata
     Writes : reasoning_output, business_meaning
+
+    Key fix (Issue 2): prior entity and relationship outputs from Nodes 1 and 2
+    are now explicitly passed into the prompt so Node 3 can refine them rather
+    than starting from scratch.
     """
     NODE = "schema_reasoning_node"
     logger.info(f"  [{NODE}] starting")
@@ -435,17 +644,34 @@ def schema_reasoning_node(state: AIProcessingState) -> dict:
     relationships: List[InferredRelationship] = state.get("inferred_relationships", [])
     profiling_outputs: List[dict] = state.get("profiling_outputs", [])
     schema_matches: Optional[dict] = state.get("schema_matches")
+    mapping_metadata: Optional[List[dict]] = state.get("mapping_metadata")
 
     # Build context strings
-    table_ctx   = _build_table_summaries(profiling_outputs)
-    match_ctx   = _build_schema_match_summary(schema_matches)
-    quality_ctx = _build_quality_signals(profiling_outputs)
+    table_ctx    = _build_compact_table_summaries(profiling_outputs)
+    match_ctx    = _build_schema_match_summary(schema_matches)
+    quality_ctx  = _build_quality_signals(profiling_outputs)
+    lineage_ctx  = _build_mapping_lineage_summary(mapping_metadata)
+
+    # Pass prior node outputs as explicit context so Node 3 can refine them
+    prior_entities_ctx = (
+        _build_entities_summary(entities)
+        if entities
+        else "No prior entity analysis available."
+    )
+    prior_rels_ctx = (
+        _build_relationships_summary(relationships)
+        if relationships
+        else "No prior relationship analysis available."
+    )
 
     # Use the unified combined_analysis_prompt for a richer single-call output
     prompt = format_combined_analysis_prompt(
         table_summaries=table_ctx,
         schema_match_summary=match_ctx,
         quality_signals=quality_ctx,
+        join_lineage_context=lineage_ctx,
+        prior_entities_summary=prior_entities_ctx,
+        prior_relationships_summary=prior_rels_ctx,
     )
     logger.info(f"  [{NODE}] prompt built  ({len(prompt)} chars)")
 

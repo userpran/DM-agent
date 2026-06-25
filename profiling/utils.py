@@ -64,7 +64,7 @@ def safe_scalar(val: Any) -> Any:
         return None
     if val is pd.NaT:
         return None
-    if isinstance(val, float) and (np.isnan(val) or np.isinf(val)):
+    if isinstance(val, (float, np.floating)) and (np.isnan(val) or np.isinf(val)):
         return None
     if isinstance(val, (np.integer,)):
         return int(val)

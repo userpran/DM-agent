@@ -184,6 +184,9 @@ class AIProcessingState(TypedDict, total=False):
     parsed_schemas     : raw parser output for every uploaded file
     profiling_outputs  : per-table profiling statistics
     schema_matches     : fuzzy-match results across tables/files
+    mapping_metadata   : column lineage + join graph + expressions from
+                         mapping query files (SELECT/JOIN SQL).  Each entry
+                         is one mapping file's enriched parse output.
 
     AI node outputs (written sequentially by each node)
     ---------------------------------------------------
@@ -203,6 +206,15 @@ class AIProcessingState(TypedDict, total=False):
     parsed_schemas:    List[ParsedSchema]
     profiling_outputs: List[ProfilingOutput]
     schema_matches:    Optional[SchemaMatch]
+
+    # ── Mapping query metadata (from mapping_query_parser) ──────────────────
+    # Each entry corresponds to one mapping SQL file and contains:
+    #   filename, tables, joins (with join_type + join_condition),
+    #   column_lineage (source_table → target_column), expressions
+    #   (COALESCE/CASE), and alias_map.
+    # This is the primary signal for relationship reasoning when a mapping
+    # query file is provided alongside DDL/CSV files.
+    mapping_metadata:  Optional[List[dict]]
 
     # ── AI reasoning outputs ────────────────────────────────────────────────
     inferred_entities:       List[InferredEntity]

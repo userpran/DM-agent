@@ -4,10 +4,14 @@ pipeline/workflow.py
 Full DM-Agent pipeline orchestrator.
 
 Workflow (sequential):
-  Stage 1 — PARSE       : csv_parser / ddl_parser
-  Stage 2 — PROFILE     : profiling.profiler
+  Stage 1 — PARSE       : csv_parser / ddl_parser / mapping_query_parser
+  Stage 2 — PROFILE     : profiling.profiler  (skipped for mapping query files)
   Stage 3 — SCHEMA MATCH: schema_matching.matcher  (skipped for single source)
   Stage 4 — AI PROCESS  : LangGraph StateGraph (4 nodes)
+
+Mapping query files (.sql / .psql / .ddl) that contain SELECT statements are
+automatically detected and routed through the mapping pipeline instead of DDL.
+Their column_lineage, joins, and expressions are forwarded to the AI layer.
 
 Each stage:
   - Is independently timed and logged
@@ -51,6 +55,7 @@ Response shape
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -121,6 +126,30 @@ def _save_ai_results(
 # Stage helpers
 # ---------------------------------------------------------------------------
 
+def _detect_file_type(content: Union[bytes, str], filename: str) -> str:
+    """
+    Determine pipeline type for a file.  SQL-family files (.sql / .ddl / .psql)
+    are inspected to decide whether they are DDL (CREATE TABLE) or a mapping
+    query (SELECT / JOIN).
+
+    Returns: "csv" | "ddl" | "mapping_query" | "unsupported"
+    """
+    lower = filename.lower()
+    if lower.endswith(".csv"):
+        return "csv"
+    if lower.endswith((".sql", ".ddl", ".psql")):
+        text = content if isinstance(content, str) else content.decode("utf-8", errors="replace")
+        # Quick heuristic: if the file has a SELECT before any CREATE TABLE it's a mapping query
+        clean = re.sub(r"--[^\n]*", " ", text)
+        clean = re.sub(r"/\*.*?\*/", " ", clean, flags=re.DOTALL).upper().strip()
+        has_select = bool(re.search(r"\bSELECT\b", clean))
+        has_create = bool(re.search(r"\bCREATE\s+TABLE\b", clean))
+        if has_select and not has_create:
+            return "mapping_query"
+        return "ddl"
+    return "unsupported"
+
+
 def _run_parse_stage(
     content: Union[bytes, str],
     filename: str,
@@ -130,28 +159,41 @@ def _run_parse_stage(
 ) -> Optional[dict]:
     """
     Stage 1: Parse a single file.
-    Returns the raw parse output dict, or None on failure.
+
+    Routes to the appropriate parser:
+      .csv            → csv_parser
+      .sql/.ddl/.psql containing CREATE TABLE → ddl_parser
+      .sql/.ddl/.psql containing SELECT       → mapping_query_parser
+
+    Returns the raw parse output dict tagged with 'source_type', or None on failure.
     """
     from ingestion_parsing.csv_parser import parse_csv
     from ingestion_parsing.ddl_parser import parse_ddl
+    from ingestion_parsing.mapping_query_parser import parse_mapping_query
 
-    lower = filename.lower()
-    is_csv = lower.endswith(".csv")
-    is_ddl = lower.endswith(".sql") or lower.endswith(".ddl")
+    pipeline_type = _detect_file_type(content, filename)
 
-    if not (is_csv or is_ddl):
+    if pipeline_type == "unsupported":
         tracer.skip("parse", reason=f"Unsupported file type: {filename}")
         return None
 
-    input_summary = {"filename": filename, "type": "csv" if is_csv else "ddl",
-                     "size_bytes": len(content)}
+    input_summary = {
+        "filename":   filename,
+        "type":       pipeline_type,
+        "size_bytes": len(content),
+    }
 
     with tracer.stage("parse", input_summary=input_summary) as st:
-        if is_csv:
+        if pipeline_type == "csv":
             if isinstance(content, str):
                 content = content.encode("utf-8")
             parsed = parse_csv(content)
-        else:
+
+        elif pipeline_type == "mapping_query":
+            text = content if isinstance(content, str) else content.decode("utf-8")
+            parsed = parse_mapping_query(text)
+
+        else:  # ddl
             text = content if isinstance(content, str) else content.decode("utf-8")
             parsed = parse_ddl(text)
 
@@ -160,11 +202,13 @@ def _run_parse_stage(
             return None
 
         st.output_summary = {
-            "table_count": parsed.get("table_count", 1),
-            "row_count":   parsed.get("row_count", 0),
-            "column_count": parsed.get("column_count", 0),
+            "source_type":   parsed.get("source_type", pipeline_type),
+            "table_count":   parsed.get("table_count", len(parsed.get("tables", []))),
+            "row_count":     parsed.get("row_count", 0),
+            "column_count":  parsed.get("column_count", len(parsed.get("columns", []))),
+            "lineage_count": len(parsed.get("column_lineage", [])),
         }
-        tracer.note(f"Parsed {filename} successfully")
+        tracer.note(f"Parsed {filename} ({pipeline_type}) successfully")
 
     # Save intermediate parse output
     _save_intermediate(parsed, f"parse_{filename.replace('.', '_')}", run_id, inter_dir)
@@ -206,6 +250,8 @@ def _run_profile_stage(
                 result = profile_table(pi)
                 saved = save_profile(result, table_name=tbl, source_file=filename, pipeline=pipeline_type)
                 dumped = result.model_dump()
+                dumped["status"] = "success"
+                dumped["error"] = None
                 dumped["_profile_meta"] = {
                     "source_file":    filename,
                     "pipeline":       pipeline_type,
@@ -401,25 +447,61 @@ def run_full_workflow(
     all_parse_results: List[dict] = []
     all_profiling_outputs: List[dict] = []
     all_parsed_schemas: List[dict] = []
-    analyze_results: List[dict] = []   # for source_extractor compatibility
+    all_mapping_metadata: List[dict] = []  # mapping query outputs (lineage + expressions)
+    analyze_results: List[dict] = []       # for source_extractor compatibility
 
     # =========================================================================
-    # STAGES 1 + 2 — Parse and Profile each file independently
+    # STAGES 1 + 2 — Parse and (where applicable) Profile each file
     # =========================================================================
     for content, filename in files:
-        lower = filename.lower()
-        pipeline_type = "csv" if lower.endswith(".csv") else "ddl"
+        pipeline_type = _detect_file_type(content, filename)
 
-        logger.info(f"  [STAGE 1+2] {filename}")
+        logger.info(f"  [STAGE 1+2] {filename}  type={pipeline_type}")
 
         # --- Parse ---
         parsed = _run_parse_stage(content, filename, tracer, run_id, inter_dir)
         if parsed is None:
-            logger.warning(f"  [workflow] parse failed for '{filename}' — skipping profile")
+            logger.warning(f"  [workflow] parse failed for '{filename}' — skipping")
             continue
 
         all_parse_results.append(parsed)
 
+        # ── Mapping query branch: enrich + collect, skip profiling ────────────
+        if pipeline_type == "mapping_query" or parsed.get("source_type") == "mapping_query":
+            from pipeline.mapping_pipeline import _resolve_aliases
+            enriched = _resolve_aliases(parsed)
+            all_mapping_metadata.append({
+                "filename":       filename,
+                "source_type":    "mapping_query",
+                "tables":         enriched.get("tables", []),
+                "joins":          enriched.get("joins", []),
+                "columns":        enriched.get("columns", []),
+                "column_lineage": enriched.get("column_lineage", []),
+                "expressions":    enriched.get("expressions", []),
+                "alias_map":      enriched.get("alias_map", {}),
+            })
+            _save_intermediate(
+                enriched,
+                f"mapping_{filename.replace('.', '_')}",
+                run_id, inter_dir
+            )
+            logger.info(
+                f"  [workflow] mapping metadata collected from '{filename}'  "
+                f"lineage={len(enriched.get('column_lineage', []))}  "
+                f"expressions={len(enriched.get('expressions', []))}"
+            )
+            # Collect for AI parsed_schemas context (as mapping_query type)
+            all_parsed_schemas.append({
+                "source_type": "mapping_query",
+                "filename":    filename,
+                "table_count": len(enriched.get("tables", [])),
+                "tables":      enriched.get("tables", []),
+                "column_lineage": enriched.get("column_lineage", []),
+                "expressions":    enriched.get("expressions", []),
+            })
+            continue  # no profiling for mapping queries
+
+        # ── CSV / DDL branch: profile as before ───────────────────────────────
         # Collect for AI parsed_schemas context
         all_parsed_schemas.append({
             "source_type": pipeline_type,
@@ -435,7 +517,10 @@ def run_full_workflow(
         all_profiling_outputs.extend(profiling_results)
 
         # Build analyze_result shape expected by source_extractor
-        profiling_out = profiling_results[0] if len(profiling_results) == 1 else profiling_results
+        if pipeline_type == "csv":
+            profiling_out = profiling_results[0] if profiling_results else {}
+        else:
+            profiling_out = profiling_results
         analyze_results.append({
             "pipeline":          pipeline_type,
             "filename":          filename,
@@ -445,23 +530,36 @@ def run_full_workflow(
             "profiling_output":  profiling_out,
         })
 
-    if not all_profiling_outputs:
+    # ── Guard: need at least profiling data OR mapping metadata to proceed ───
+    if not all_profiling_outputs and not all_mapping_metadata:
         trace = tracer.build(overall_status="error")
         return {
-            "run_id":           run_id,
-            "overall_status":   "error",
-            "error":            "No tables were successfully profiled",
-            "stages_completed": ["parse"],
-            "parse_results":    all_parse_results,
+            "run_id":            run_id,
+            "overall_status":    "error",
+            "error":             (
+                "No tables were successfully profiled and no mapping query metadata "
+                "was extracted. Please upload at least one .csv, .sql, or .ddl file "
+                "containing a CREATE TABLE statement, or a .sql file containing a "
+                "SELECT/JOIN mapping query."
+            ),
+            "stages_completed":  ["parse"],
+            "parse_results":     all_parse_results,
             "profiling_outputs": [],
-            "schema_matches":   None,
-            "ai_output":        None,
-            "saved_ai_path":    None,
-            "trace":            trace,
-            "elapsed_ms":       round((time.time() - t_total) * 1000, 1),
+            "mapping_metadata":  None,
+            "schema_matches":    None,
+            "ai_output":         None,
+            "saved_ai_path":     None,
+            "trace":             trace,
+            "elapsed_ms":        round((time.time() - t_total) * 1000, 1),
         }
 
-    logger.info(f"  [workflow] {len(all_profiling_outputs)} table(s) profiled")
+    if all_profiling_outputs:
+        logger.info(f"  [workflow] {len(all_profiling_outputs)} table(s) profiled")
+    else:
+        logger.info(
+            "  [workflow] 0 tables profiled — proceeding with mapping metadata only "
+            f"({len(all_mapping_metadata)} mapping file(s))"
+        )
 
     # =========================================================================
     # STAGE 3 — Schema Matching
@@ -475,10 +573,27 @@ def run_full_workflow(
     # STAGE 4 — AI Processing via LangGraph
     # =========================================================================
     logger.info("  [STAGE 4] AI PROCESSING (LangGraph)")
+    if all_mapping_metadata:
+        logger.info(
+            f"  [workflow] forwarding mapping metadata to AI layer: "
+            f"{len(all_mapping_metadata)} mapping file(s)  "
+            f"total_lineage={sum(len(m.get('column_lineage', [])) for m in all_mapping_metadata)}"
+        )
+
+    # Inject mapping_metadata into parsed_schemas so AI nodes can access lineage
+    ai_parsed_schemas = list(all_parsed_schemas)  # copy to avoid mutation
+    for mm in all_mapping_metadata:
+        # If not already represented in parsed_schemas, add it
+        if not any(
+            s.get("filename") == mm["filename"] and s.get("source_type") == "mapping_query"
+            for s in ai_parsed_schemas
+        ):
+            ai_parsed_schemas.append(mm)
+
     ai_output = _run_ai_stage(
         profiling_outputs=all_profiling_outputs,
         schema_matches=schema_matches,
-        parsed_schemas=all_parsed_schemas,
+        parsed_schemas=ai_parsed_schemas,
         tracer=tracer,
         run_id=run_id,
         inter_dir=inter_dir,
@@ -511,7 +626,7 @@ def run_full_workflow(
             "saved_at":       datetime.now(timezone.utc).isoformat(),
             "source_files":   filenames,
             "overall_status": overall,
-            "schema_version": "1.0",
+            "schema_version": "1.1",
         },
         # Unified output contract
         "entities":         ai_output.get("entities", []),
@@ -529,6 +644,8 @@ def run_full_workflow(
             for po in all_profiling_outputs
         ],
         "schema_match_summary": schema_matches.get("summary") if schema_matches else None,
+        # Mapping query metadata (column lineage + join graph + expressions)
+        "mapping_metadata": all_mapping_metadata if all_mapping_metadata else None,
         # Housekeeping
         "ai_errors":   ai_output.get("errors", []),
         "ai_metadata": ai_output.get("metadata", []),
@@ -547,6 +664,7 @@ def run_full_workflow(
         "stages_completed":  stages_completed,
         "parse_results":     all_parse_results,
         "profiling_outputs": all_profiling_outputs,
+        "mapping_metadata":  all_mapping_metadata if all_mapping_metadata else None,
         "schema_matches":    schema_matches,
         "ai_output":         ai_output,
         "saved_ai_path":     str(saved_ai_path) if saved_ai_path else None,

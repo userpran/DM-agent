@@ -195,7 +195,7 @@ entity_extraction_prompt = PromptTemplate(
     template   = _ENTITY_EXTRACTION_TEMPLATE,
     system     = _SYSTEM_BASE,
     required   = ["table_summaries", "schema_match_summary"],
-    max_tokens = 1024,
+    max_tokens = 4096,
 )
 
 
@@ -209,8 +209,9 @@ entity_extraction_prompt = PromptTemplate(
 _RELATIONSHIP_REASONING_TEMPLATE = textwrap.dedent("""\
     ## Task: Relationship Reasoning
 
-    Given the extracted entities and the underlying column-level profiling data,
-    identify all relationships between entities.
+    Given the extracted entities, the underlying column-level profiling data,
+    and any confirmed JOIN conditions from mapping query files, identify all
+    relationships between entities.
 
     ---
     ### Extracted Entities
@@ -221,17 +222,22 @@ _RELATIONSHIP_REASONING_TEMPLATE = textwrap.dedent("""\
     {column_details}
 
     ---
+    ### Confirmed JOIN Conditions & Column Lineage (from mapping query)
+    {join_lineage_context}
+
+    ---
     ## Instructions
 
-    Evidence patterns to look for:
-    1. **Foreign key columns** — a column named "<entity>_id" or "<entity>_key"
+    Evidence priority (highest → lowest):
+    1. **Confirmed JOINs** — use the JOIN conditions above as ground truth for
+       FK relationships. These have confidence >= 0.95.
+    2. **Foreign key columns** — a column named "<entity>_id" or "<entity>_key"
        whose values (sample_values) are likely IDs from another entity's PK.
-    2. **Bridge / junction tables** — a table whose columns are almost exclusively
+    3. **Bridge / junction tables** — a table whose columns are almost exclusively
        FK references to two or more other entities (many-to-many signal).
-    3. **Self-references** — a column in an entity that references the same
-       entity's PK (e.g. "manager_id" → Employee, "parent_category_id" → Category).
-    4. **Implicit keys** — columns that share a name with another entity's PK even
-       if not named "_id" (e.g. "order_number" in a Shipment table → Order).
+    4. **Self-references** — a column in an entity that references the same
+       entity's PK (e.g. "manager_id" → Employee).
+    5. **Implicit keys** — columns sharing a name with another entity's PK.
 
     Cardinality rules:
     - one_to_one   : PK in A references PK in B; both are unique.
@@ -261,11 +267,11 @@ _RELATIONSHIP_REASONING_TEMPLATE = textwrap.dedent("""\
 
 relationship_reasoning_prompt = PromptTemplate(
     name       = "relationship_reasoning",
-    version    = "v1.1",
+    version    = "v1.2",
     template   = _RELATIONSHIP_REASONING_TEMPLATE,
     system     = _SYSTEM_BASE,
-    required   = ["entities_summary", "column_details"],
-    max_tokens = 1024,
+    required   = ["entities_summary", "column_details", "join_lineage_context"],
+    max_tokens = 4096,
 )
 
 
@@ -357,7 +363,7 @@ canonical_schema_prompt = PromptTemplate(
     template   = _CANONICAL_SCHEMA_TEMPLATE,
     system     = _SYSTEM_BASE,
     required   = ["entities_summary", "relationships_summary", "quality_signals"],
-    max_tokens = 2048,
+    max_tokens = 4096,
 )
 
 
@@ -393,20 +399,33 @@ _COMBINED_ANALYSIS_TEMPLATE = textwrap.dedent("""\
     {quality_signals}
 
     ---
+    ### Confirmed JOIN Conditions & Column Lineage (from mapping query)
+    {join_lineage_context}
+
+    ---
+    ### Previously Inferred Entities & Relationships (from earlier analysis stages)
+    {prior_entities_summary}
+
+    {prior_relationships_summary}
+
+    ---
     ## Instructions
 
     Entity extraction:
     - Identify every distinct real-world business object.
     - Group tables/columns that describe the same concept.
+    - Refine and confirm the previously inferred entities above if they are provided.
 
     Relationship reasoning:
-    - Look for FK patterns, bridge tables, and self-references.
+    - Treat confirmed JOIN conditions as ground truth (confidence >= 0.95).
+    - Look for FK patterns, bridge tables, and self-references in column data.
     - Assign cardinality (one_to_one, one_to_many, many_to_many).
+    - Refine and confirm the previously inferred relationships above if provided.
 
     Business meaning:
     - Summarise what domain this data comes from (e.g. "e-commerce order management").
     - Describe the overall data quality level.
-    - Provide 2–5 concrete recommendations.
+    - Provide 2-5 concrete recommendations.
 
     ---
     ## Output Format
@@ -458,11 +477,14 @@ _COMBINED_ANALYSIS_TEMPLATE = textwrap.dedent("""\
 
 combined_analysis_prompt = PromptTemplate(
     name       = "combined_analysis",
-    version    = "v1.1",
+    version    = "v1.2",
     template   = _COMBINED_ANALYSIS_TEMPLATE,
     system     = _SYSTEM_BASE,
-    required   = ["table_summaries", "schema_match_summary", "quality_signals"],
-    max_tokens = 2048,
+    required   = [
+        "table_summaries", "schema_match_summary", "quality_signals",
+        "join_lineage_context", "prior_entities_summary", "prior_relationships_summary",
+    ],
+    max_tokens = 4096,
 )
 
 
@@ -510,11 +532,13 @@ def format_entity_extraction_prompt(
 def format_relationship_mapping_prompt(
     entities_summary: str,
     column_details: str,
+    join_lineage_context: str = "No mapping query provided — infer relationships from column names.",
 ) -> str:
     """Render the relationship reasoning prompt with concrete data."""
     return relationship_reasoning_prompt.render(
         entities_summary=entities_summary,
         column_details=column_details,
+        join_lineage_context=join_lineage_context,
     )
 
 
@@ -535,10 +559,16 @@ def format_combined_analysis_prompt(
     table_summaries: str,
     schema_match_summary: str = "No schema matching was performed.",
     quality_signals: str = "No quality signals available.",
+    join_lineage_context: str = "No mapping query provided — infer relationships from column names.",
+    prior_entities_summary: str = "No prior entity analysis available.",
+    prior_relationships_summary: str = "No prior relationship analysis available.",
 ) -> str:
     """Render the unified combined analysis prompt with concrete data."""
     return combined_analysis_prompt.render(
         table_summaries=table_summaries,
         schema_match_summary=schema_match_summary,
         quality_signals=quality_signals,
+        join_lineage_context=join_lineage_context,
+        prior_entities_summary=prior_entities_summary,
+        prior_relationships_summary=prior_relationships_summary,
     )

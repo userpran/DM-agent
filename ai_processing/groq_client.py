@@ -11,7 +11,8 @@ Production Groq LLM client with:
 
 Model
 -----
-Default: llama-3.1-8b-instant  (fast, JSON-reliable, Groq-hosted)
+Default: meta-llama/llama-4-scout-17b-16e-instruct
+         (MoE 17B-active/109B-total, 30K TPM free tier, 128K context, Groq-hosted)
 
 Public API
 ----------
@@ -49,11 +50,11 @@ logger = get_logger(__name__)
 # Configuration constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL        = "llama-3.1-8b-instant"   # as specified by requirements
-FALLBACK_MODEL       = "llama-3.3-70b-versatile" # used only if default fails
+DEFAULT_MODEL        = "meta-llama/llama-4-scout-17b-16e-instruct"  # 30K TPM free tier, 128K ctx
+FALLBACK_MODEL       = "llama-3.3-70b-versatile"                      # used only if default fails
 DEFAULT_TEMPERATURE  = 0.0      # deterministic JSON output
-DEFAULT_MAX_TOKENS   = 2048
-DEFAULT_TIMEOUT_SEC  = 30       # seconds per LLM call
+DEFAULT_MAX_TOKENS   = 4096     # raised from 2048; llama-4-scout supports up to 8192
+DEFAULT_TIMEOUT_SEC  = 60       # seconds per LLM call (raised: large prompts need headroom)
 MAX_RETRY_ATTEMPTS   = 3        # total attempts (1 original + 2 retries)
 RETRY_BASE_DELAY_SEC = 1.5      # exponential back-off base (1.5s, 3s, 6s)
 
@@ -469,8 +470,11 @@ class _StubGroqClient:
     }
 
     _REASONING_STUB = {
-        "entities":      [],
-        "relationships": [],
+        "entities":              [],
+        "relationships":         [],
+        # Also expose under the inferred_* keys that canonical_schema_node reads
+        "inferred_entities":     [],
+        "inferred_relationships": [],
         "business_meaning": {
             "domain":             "Unconfigured",
             "summary":            "Stub response. Set GROQ_API_KEY in DM-agent/.env.",
@@ -488,13 +492,24 @@ class _StubGroqClient:
     }
 
     def invoke(self, messages: list) -> _StubMessage:
+        """
+        Route stub response based on the unique '## Task:' heading in each prompt.
+        Using the task heading is more reliable than keyword search because all
+        prompts mention 'entity', 'relationship', etc. in their instructions.
+        """
         user_text = "".join(getattr(m, "content", "").lower() for m in messages)
-        if "entity extraction" in user_text:
+
+        # Match on the unique Task heading anchored at the start of each template
+        if "## task: entity extraction" in user_text:
             payload = self._ENTITY_STUB
-        elif "relationship" in user_text and "mapping" in user_text:
+        elif "## task: relationship reasoning" in user_text:
             payload = self._RELATIONSHIP_STUB
+        elif "## task: canonical schema generation" in user_text:
+            payload = {"canonical_schema": {"entities": [], "relationships": []}}
         else:
+            # combined_analysis / schema_reasoning node
             payload = self._REASONING_STUB
+
         logger.info("  [stub groq] returning placeholder response")
         return _StubMessage(json.dumps(payload))
 
@@ -516,7 +531,7 @@ def get_groq_client(
 
     Parameters
     ----------
-    model       : Groq model identifier. Default: llama-3.1-8b-instant
+    model       : Groq model identifier. Default: meta-llama/llama-4-scout-17b-16e-instruct
     temperature : 0.0 for deterministic JSON; increase for creative tasks
     max_tokens  : Hard cap on response length
     timeout     : Per-call timeout passed to call_llm(); stored on client

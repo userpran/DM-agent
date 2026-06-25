@@ -13,9 +13,16 @@ Graph topology (sequential)
        │
        ▼
   relationship_mapping_node    ← Stage 2: map FK/association relationships
+                                          (uses confirmed JOIN conditions
+                                           from mapping_metadata when present)
        │
        ▼
   schema_reasoning_node        ← Stage 3: quality assessment + recommendations
+                                          (refines Stage 1+2 outputs via
+                                           prior_entities/relationships context)
+       │
+       ▼
+  canonical_schema_node        ← Stage 4: normalised, source-agnostic schema blueprint
        │
        ▼
     [END]
@@ -137,11 +144,22 @@ def run_ai_pipeline(
             "metadata": [],
         }
 
+    # ── Extract mapping_metadata from parsed_schemas ────────────────────────
+    # Mapping query files land in parsed_schemas with source_type = "mapping_query".
+    # Pull them out into their own list so AI nodes can access join/lineage data
+    # directly from state rather than digging through parsed_schemas.
+    extracted_mapping_metadata: List[dict] = [
+        s for s in (parsed_schemas or [])
+        if s.get("source_type") == "mapping_query"
+    ]
+
     # ── Build initial state ─────────────────────────────────────────────────
     initial_state: AIProcessingState = {
         "parsed_schemas":    parsed_schemas or [],
         "profiling_outputs": profiling_outputs,
         "schema_matches":    schema_matches,
+        # Mapping metadata — populated from parsed_schemas above
+        "mapping_metadata":  extracted_mapping_metadata if extracted_mapping_metadata else None,
         # Outputs -- start empty; each node fills its section
         "inferred_entities":       [],
         "inferred_relationships":  [],
@@ -153,10 +171,11 @@ def run_ai_pipeline(
         "metadata": [],
     }
 
-    logger.info("━━━ AI PIPELINE START ━━━")
+    logger.info("AI PIPELINE START")
     logger.info(
         f"  Input: {len(profiling_outputs)} profiling output(s), "
-        f"schema_matches={'yes' if schema_matches else 'no'}"
+        f"schema_matches={'yes' if schema_matches else 'no'}  "
+        f"mapping_metadata={len(extracted_mapping_metadata)} file(s)"
     )
 
     # ── Invoke graph ────────────────────────────────────────────────────────
