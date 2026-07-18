@@ -1,0 +1,6 @@
+pandas
+pydantic
+networkx
+sqlparse
+sqlalchemy
+graphviz
