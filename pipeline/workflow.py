@@ -54,6 +54,7 @@ Response shape
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import json
 import re
 import time
@@ -61,6 +62,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+from edw_generator import build_warehouse_model
 
 from pipeline.logger import get_logger
 from pipeline.workflow_tracer import WorkflowTracer
@@ -394,7 +397,79 @@ def _run_ai_stage(
 
     return ai_result
 
+# ---------------------------------------------------------------------------
+# Stage 5 — EDW MODEL GENERATION
+# ---------------------------------------------------------------------------
 
+def _run_edw_stage(
+    ai_output: dict,
+    tracer: WorkflowTracer,
+    run_id: str,
+    inter_dir: Path,
+):
+    """
+    Stage 5: Enterprise Data Warehouse Model Generation.
+
+    Converts the Canonical Schema produced by the AI stage into a
+    WarehouseModel. The WarehouseModel is saved as an intermediate
+    artifact and returned for downstream stages.
+    """
+
+    with tracer.stage(
+        "edw_generation",
+        input_summary={
+            "canonical_schema_available": bool(
+                ai_output.get("canonical_schema")
+            ),
+        },
+    ) as st:
+
+        logger.info("  [workflow] starting EDW model generation")
+
+        canonical_schema = ai_output.get("canonical_schema")
+
+        if not canonical_schema:
+            logger.warning(
+                "  [workflow] canonical schema unavailable - skipping EDW generation"
+            )
+
+            st.output_summary = {
+                "dimensions": 0,
+                "facts": 0,
+                "relationships": 0,
+            }
+
+            return None
+
+        warehouse_model = build_warehouse_model(
+            canonical_schema
+        )
+        
+        warehouse_model_dict = asdict(
+            warehouse_model
+        )
+        
+        _save_intermediate(
+            warehouse_model_dict,
+            "warehouse_model",
+            run_id,
+            inter_dir,
+        )
+
+        st.output_summary = {
+            "dimensions": len(warehouse_model.dimensions),
+            "facts": len(warehouse_model.facts),
+            "relationships": len(warehouse_model.relationships),
+        }
+
+        logger.info(
+            f"  [workflow] EDW generation complete: "
+            f"(dimensions={len(warehouse_model.dimensions)}, "
+            f"facts={len(warehouse_model.facts)}, "
+            f"relationships={len(warehouse_model.relationships)})"
+        )
+
+        return warehouse_model
 # ---------------------------------------------------------------------------
 # Main workflow orchestrator
 # ---------------------------------------------------------------------------
@@ -405,7 +480,7 @@ def run_full_workflow(
 ) -> dict:
     """
     Execute the complete DM-Agent pipeline:
-      Parse -> Profile -> Schema Match -> AI Processing
+      Parse -> Profile -> Schema Match -> AI Processing -> EDW Generation
 
     Parameters
     ----------
@@ -440,7 +515,9 @@ def run_full_workflow(
 
     logger.info(f"WORKFLOW START  run_id={run_id}  files={filenames}")
     logger.info("  " + "=" * 60)
-    logger.info("  Graph: PARSE -> PROFILE -> SCHEMA_MATCH -> AI_PROCESSING")
+    logger.info(
+        "  Graph: PARSE -> PROFILE -> SCHEMA_MATCH -> AI_PROCESSING -> EDW_GENERATION"
+    )
     logger.info("  " + "=" * 60)
 
     # Accumulate across all files
@@ -598,6 +675,13 @@ def run_full_workflow(
         run_id=run_id,
         inter_dir=inter_dir,
     )
+    
+    warehouse_model = _run_edw_stage(
+        ai_output=ai_output,
+        tracer=tracer,
+        run_id=run_id,
+        inter_dir=inter_dir,
+    )
 
     # =========================================================================
     # Determine overall status
@@ -633,6 +717,11 @@ def run_full_workflow(
         "relationships":    ai_output.get("relationships", []),
         "business_meaning": ai_output.get("business_meaning"),
         "canonical_schema": ai_output.get("canonical_schema"),
+        "warehouse_model": (
+    asdict(warehouse_model)
+    if warehouse_model is not None
+    else None
+),
         # Supporting data
         "profiling_summary": [
             {
@@ -667,6 +756,7 @@ def run_full_workflow(
         "mapping_metadata":  all_mapping_metadata if all_mapping_metadata else None,
         "schema_matches":    schema_matches,
         "ai_output":         ai_output,
+        "warehouse_model":   warehouse_model,
         "saved_ai_path":     str(saved_ai_path) if saved_ai_path else None,
         "trace":             trace,
         "elapsed_ms":        total_ms,
