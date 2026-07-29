@@ -8,6 +8,8 @@ Workflow (sequential):
   Stage 2 — PROFILE     : profiling.profiler  (skipped for mapping query files)
   Stage 3 — SCHEMA MATCH: schema_matching.matcher  (skipped for single source)
   Stage 4 — AI PROCESS  : LangGraph StateGraph (4 nodes)
+  Stage 5   — EDW GENERATION : edw_generator.build_warehouse_model
+  Stage 5.5 — ER DIAGRAM     : er_diagram.generate_er_diagram (Mermaid ERD + lineage report)
 
 Mapping query files (.sql / .psql / .ddl) that contain SELECT statements are
 automatically detected and routed through the mapping pipeline instead of DDL.
@@ -64,15 +66,17 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from edw_generator import build_warehouse_model
+from er_diagram import generate_er_diagram
 
 from pipeline.logger import get_logger
 from pipeline.workflow_tracer import WorkflowTracer
 
 logger = get_logger(__name__)
 
-# Output directory for AI results
+# Output directories
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 AI_RESULTS_DIR: Path = _REPO_ROOT / "output" / "ai_results"
+ER_OUTPUT_DIR:  Path = _REPO_ROOT / "output" / "er_diagrams"
 
 
 # ---------------------------------------------------------------------------
@@ -470,6 +474,69 @@ def _run_edw_stage(
         )
 
         return warehouse_model
+
+
+# ---------------------------------------------------------------------------
+# Stage 5.5 — ER DIAGRAM GENERATION
+# ---------------------------------------------------------------------------
+
+def _run_er_stage(
+    warehouse_model,
+    ai_output: dict,
+    tracer: "WorkflowTracer",
+    run_id: str,
+    output_dir: Path,
+):
+    """
+    Stage 5.5: ER Diagram Generation.
+
+    Calls the er_diagram module to produce:
+      - output/er_diagrams/<run_id>/er_<run_id>.mmd   (Mermaid ERD)
+      - output/er_diagrams/<run_id>/lineage_<run_id>.md (lineage report)
+
+    This stage is fully non-fatal: any error is captured in the returned
+    ERDiagramResult.error field and never propagates to the caller.
+    """
+    with tracer.stage(
+        "er_diagram",
+        input_summary={
+            "warehouse_model_available": warehouse_model is not None,
+            "dimensions": len(warehouse_model.dimensions) if warehouse_model else 0,
+            "facts":      len(warehouse_model.facts)      if warehouse_model else 0,
+        },
+    ) as st:
+        logger.info("  [STAGE 5.5] ER DIAGRAM GENERATION")
+
+        er_result = generate_er_diagram(
+            warehouse_model=warehouse_model,
+            ai_output=ai_output,
+            run_id=run_id,
+            output_dir=output_dir,
+        )
+
+        if er_result.error:
+            logger.warning(
+                f"  [workflow] ER diagram generation warning: {er_result.error}"
+            )
+
+        st.output_summary = {
+            "mmd_path":          str(er_result.mmd_path) if er_result.mmd_path else None,
+            "lineage_path":      str(er_result.lineage_path) if er_result.lineage_path else None,
+            "entity_count":      er_result.entity_count,
+            "relationship_count": er_result.relationship_count,
+            "error":             er_result.error,
+        }
+
+        logger.info(
+            f"  [workflow] ER diagram complete: "
+            f"entities={er_result.entity_count}  "
+            f"relationships={er_result.relationship_count}  "
+            f"mmd={er_result.mmd_path.name if er_result.mmd_path else 'n/a'}"
+        )
+
+        return er_result
+
+
 # ---------------------------------------------------------------------------
 # Main workflow orchestrator
 # ---------------------------------------------------------------------------
@@ -684,6 +751,18 @@ def run_full_workflow(
     )
 
     # =========================================================================
+    # STAGE 5.5 — ER Diagram Generation
+    # =========================================================================
+    logger.info("  [STAGE 5.5] ER DIAGRAM GENERATION")
+    er_result = _run_er_stage(
+        warehouse_model=warehouse_model,
+        ai_output=ai_output,
+        tracer=tracer,
+        run_id=run_id,
+        output_dir=ER_OUTPUT_DIR,
+    )
+
+    # =========================================================================
     # Determine overall status
     # =========================================================================
     stage_statuses = {s.status for s in tracer._stages}
@@ -757,6 +836,13 @@ def run_full_workflow(
         "schema_matches":    schema_matches,
         "ai_output":         ai_output,
         "warehouse_model":   warehouse_model,
+        "er_diagram": {
+            "mmd_path":          str(er_result.mmd_path)     if er_result and er_result.mmd_path     else None,
+            "lineage_path":      str(er_result.lineage_path) if er_result and er_result.lineage_path else None,
+            "entity_count":      er_result.entity_count      if er_result else 0,
+            "relationship_count": er_result.relationship_count if er_result else 0,
+            "error":             er_result.error             if er_result else "stage not run",
+        },
         "saved_ai_path":     str(saved_ai_path) if saved_ai_path else None,
         "trace":             trace,
         "elapsed_ms":        total_ms,
