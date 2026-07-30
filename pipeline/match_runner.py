@@ -148,15 +148,5 @@ def run_match_pipeline(
             },
         )
 
-    elapsed = round((time.time() - start) * 1000, 1)
-    logger.info(f"MATCH pipeline — done in {elapsed}ms")
-
-    return {
-        "status": "success",
-        "stages_completed": ["analyze", "extract", "match"],
-        "error": None,
-        "analyze_results": analyze_results,
-        "sources_extracted": sources,
-        "matching_output": matching.model_dump(),
-        "elapsed_ms": elapsed,
-    }
+    stages_completed = ["analyze", "extract", "match"]
+    

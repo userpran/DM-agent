@@ -55,7 +55,9 @@ Response shape
 """
 
 from __future__ import annotations
-
+import os
+from dotenv import load_dotenv
+load_dotenv() # Looks for .env in your root folder automatically
 from dataclasses import asdict
 import json
 import re
@@ -334,6 +336,19 @@ def _run_schema_match_stage(
     _save_intermediate(matched, f"schema_match", run_id, inter_dir)
     return matched
 
+def _summarise_for_ai(profiling_outputs: list, max_cols_per_table: int = 20) -> list:
+    """Truncate profiling data to reduce token usage before sending to LLM."""
+    summarised = []
+    for po in profiling_outputs:
+        cols = po.get("column_profiles", [])
+        summarised.append({
+            "table_name":    po.get("table_name"),
+            "column_count":  po.get("table_summary", {}).get("column_count", 0),
+            "pk_candidates": po.get("table_summary", {}).get("pk_candidates", []),
+            "column_profiles": cols[:max_cols_per_table],
+            "truncated":     len(cols) > max_cols_per_table
+        })
+    return summarised
 
 def _run_ai_stage(
     profiling_outputs: List[dict],
@@ -349,6 +364,7 @@ def _run_ai_stage(
     """
     from ai_processing.graph import run_ai_pipeline
 
+    
     node_names = [
         "entity_extraction_node",
         "relationship_mapping_node",
@@ -365,11 +381,15 @@ def _run_ai_stage(
         logger.info("  [workflow] starting LangGraph AI pipeline")
         logger.info(f"  [workflow] graph: {' -> '.join(node_names)}")
 
+
+        summarised_profiling = _summarise_for_ai(profiling_outputs, max_cols_per_table=10)
+        logger.debug(f"  [workflow] profiling truncated for AI: {len(profiling_outputs)} table(s), max 20 cols each")  
+
         ai_result = run_ai_pipeline(
-            profiling_outputs=profiling_outputs,
-            schema_matches=schema_matches,
-            parsed_schemas=parsed_schemas,
-        )
+         profiling_outputs=summarised_profiling, 
+         schema_matches=schema_matches,
+         parsed_schemas=parsed_schemas,
+    )
 
         ai_status = ai_result.get("status", "error")
         entities  = ai_result.get("entities", [])
@@ -475,6 +495,51 @@ def _run_edw_stage(
 
         return warehouse_model
 
+
+# ---------------------------------------------------------------------------
+# Stage 5.2 — DDL SCRIPT GENERATION
+# ---------------------------------------------------------------------------
+
+def _run_ddl_stage(
+    warehouse_model,
+    tracer: WorkflowTracer,
+    run_id: str,
+):
+    with tracer.stage(
+        "ddl_generation",
+        input_summary={
+            "warehouse_model_available": warehouse_model is not None,
+        },
+    ) as st:
+        logger.info("  [STAGE 5.2] DDL SCRIPT GENERATION")
+        if warehouse_model is None:
+            st.output_summary = {"saved_file_path": None}
+            return None
+
+        try:
+            from pipeline.ddl_generator import generate_ddl_from_edw, save_ddl
+            wm_dict = asdict(warehouse_model)
+
+            # Map the keys to match what ddl_generator expects
+            payload_for_ddl = {
+                "dimension_tables": wm_dict.get("dimensions", []),
+                "fact_tables": wm_dict.get("facts", []),
+                "relationships": wm_dict.get("relationships", [])
+            }
+            
+            sql_script = generate_ddl_from_edw(payload_for_ddl)
+            saved_file_path = save_ddl(
+             sql_script,
+             f"output/ddl/generated_edw_schema_{run_id}.sql" 
+            )
+            
+            st.output_summary = {"saved_file_path": saved_file_path}
+            logger.info(f"  [workflow] DDL generated and saved to {saved_file_path}")
+            return saved_file_path
+        except Exception as ddl_err:
+            logger.error(f"  [workflow] DDL generation warning: {ddl_err}")
+            st.end("error", error=str(ddl_err))
+            return None
 
 # ---------------------------------------------------------------------------
 # Stage 5.5 — ER DIAGRAM GENERATION
@@ -743,6 +808,9 @@ def run_full_workflow(
         inter_dir=inter_dir,
     )
     
+    # =========================================================================
+    # STAGE 5 — EDW MODEL GENERATION
+    # =========================================================================
     warehouse_model = _run_edw_stage(
         ai_output=ai_output,
         tracer=tracer,
@@ -751,9 +819,17 @@ def run_full_workflow(
     )
 
     # =========================================================================
-    # STAGE 5.5 — ER Diagram Generation
+    # STAGE 5.2 — DDL GENERATION
     # =========================================================================
-    logger.info("  [STAGE 5.5] ER DIAGRAM GENERATION")
+    _run_ddl_stage(
+     warehouse_model=warehouse_model,
+     tracer=tracer,
+     run_id=run_id,        # pass it through
+)
+
+    # =========================================================================
+    # STAGE 5.5 — ER DIAGRAM GENERATION
+    # =========================================================================
     er_result = _run_er_stage(
         warehouse_model=warehouse_model,
         ai_output=ai_output,
@@ -836,6 +912,7 @@ def run_full_workflow(
         "schema_matches":    schema_matches,
         "ai_output":         ai_output,
         "warehouse_model":   warehouse_model,
+        "ddl_path": str(_REPO_ROOT / "output" / "ddl" / f"generated_edw_schema_{run_id}.sql"),
         "er_diagram": {
             "mmd_path":          str(er_result.mmd_path)     if er_result and er_result.mmd_path     else None,
             "lineage_path":      str(er_result.lineage_path) if er_result and er_result.lineage_path else None,

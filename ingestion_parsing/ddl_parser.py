@@ -2,24 +2,36 @@ import sqlparse
 from sqlparse.tokens import DDL
 import re
 
+
 def extract_table_name(statement) -> str:
     """
-    Loops through the tokenized parts of a CREATE statement to isolate the exact table name.
+    Extracts the table name from a CREATE TABLE statement using Regex.
+    Handles 'IF NOT EXISTS', schema prefixes (e.g. staging.tablename),
+    and quoted identifiers.
     """
-    # Filter out whitespace tokens to get clean keyword sequences
-    tokens = [t for t in statement.tokens if not t.is_whitespace]
-    for i, token in enumerate(tokens):
-        # Look for the start of the 'CREATE' definition.
-        if token.ttype is DDL and token.normalized.upper() == "CREATE":
-            # Jump past common SQL modifier keywords to find the table name token
-            for j in range(i + 1, len(tokens)):
-                val = tokens[j].normalized.upper()
-                if val in ("TABLE", "OR", "REPLACE", "IF", "NOT", "EXISTS"):
-                    continue
-                # Clean off SQL wrappers like double quotes or backticks and return the clean name
-                return str(tokens[j]).strip().strip('"').strip('`')
-            
-    return ""   #if no name found return empty string
+    stmt_str = str(statement)
+    
+    # Regex pattern breakdown:
+    # CREATE\s+(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+  -> Matches CREATE [TEMP] TABLE
+    # (?:IF\s+NOT\s+EXISTS\s+)?                                -> Skips 'IF NOT EXISTS' if present
+    # (?:([a-zA-Z0-9_"`]+)\.)?                                 -> Group 1: Optional Schema Name (e.g. staging.)
+    # ([a-zA-Z0-9_"`]+)                                        -> Group 2: Actual Table Name
+    pattern = r'CREATE\s+(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:([a-zA-Z0-9_"`]+)\.)?([a-zA-Z0-9_"`]+)'
+    
+    match = re.search(pattern, stmt_str, re.IGNORECASE)
+    if match:
+        schema_part = match.group(1)
+        table_part = match.group(2)
+        
+        # Clean quotes/backticks
+        clean_table = table_part.strip().strip('"').strip('`') if table_part else ""
+        clean_schema = schema_part.strip().strip('"').strip('`') if schema_part else ""
+        
+        if clean_schema:
+            return f"{clean_schema}.{clean_table}"
+        return clean_table
+
+    return ""
 
 def process_column(col_def: str, columns: list):
     """

@@ -1,0 +1,48 @@
+{
+  "run_id": "86c3493e",
+  "overall_status": "success",
+  "edw_model": {
+    "edw_schema_type": "star",
+    "dimension_tables": [
+      {
+        "table_name": "dwh.dim_customer",
+        "primary_key": "dim_customer_sk",
+        "attributes": [
+          {"name": "core_cust_id", "type": "character varying(11)"},
+          {"name": "corporate_name", "type": "text"},
+          {"name": "city", "type": "character(50)"}
+        ]
+      },
+      {
+        "table_name": "dwh.dim_branch",
+        "primary_key": "dim_branch_sk",
+        "attributes": [
+          {"name": "sol_id", "type": "character(8)"},
+          {"name": "sol_desc", "type": "character varying(132)"}
+        ]
+      }
+    ],
+    "fact_tables": [
+      {
+        "table_name": "dwh.fact_loan_account",
+        "primary_key": "fact_loan_sk",
+        "foreign_keys": [
+          {
+            "column_name": "dim_customer_sk",
+            "references_table": "dwh.dim_customer",
+            "references_column": "dim_customer_sk"
+          },
+          {
+            "column_name": "dim_branch_sk",
+            "references_table": "dwh.dim_branch",
+            "references_column": "dim_branch_sk"
+          }
+        ],
+        "measures": [
+          {"name": "clr_bal_amt", "type": "numeric(20,4)"},
+          {"name": "dis_amt", "type": "numeric(18,2)"}
+        ]
+      }
+    ]
+  }
+}
