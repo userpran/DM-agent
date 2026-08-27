@@ -80,14 +80,19 @@ def generate_ddl_from_edw(edw_model: Dict[str, Any]) -> str:
     for dim in dimensions:
         # Support both field name conventions
         table_name = dim.get("table_name") or f"dim_{dim.get('name', 'unknown').lower()}"
-        pk_col = dim.get("primary_key", "id")
-        
-        # Support both "attributes" and "columns"
+        pk_name = dim.get("primary_key")
+        # Determine primary key column definition
         attributes = dim.get("attributes") or dim.get("columns", [])
-
+        # Find attribute dict for primary key if exists
+        pk_attr = next((a for a in attributes if isinstance(a, dict) and a.get("name") == pk_name), None) if pk_name else None
+        if pk_name and pk_attr:
+            pk_type = _map_sql_type(pk_attr.get("type") or pk_attr.get("data_type", "text"))
+        else:
+            # No explicit source PK – generate surrogate SERIAL
+            pk_name = "id"
+            pk_type = "SERIAL"
         lines = [f"CREATE TABLE IF NOT EXISTS {table_name} ("]
-        lines.append(f"    {pk_col} SERIAL PRIMARY KEY,")
-
+        lines.append(f"    {pk_name} {pk_type} PRIMARY KEY,")
         for attr in attributes:
             if isinstance(attr, dict):
                 col_name = attr.get("name")
@@ -97,10 +102,9 @@ def generate_ddl_from_edw(edw_model: Dict[str, Any]) -> str:
                 col_name = str(attr)
                 col_type = "VARCHAR(255)"
                 is_pk = False
-
-            if col_name and col_name != pk_col and not is_pk:
+            # Skip the primary key column (already added)
+            if col_name and col_name != pk_name and not is_pk:
                 lines.append(f"    {col_name} {col_type},")
-
         lines.append("    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
         lines.append(");")
         ddl_statements.append("\n".join(lines))
@@ -113,10 +117,6 @@ def generate_ddl_from_edw(edw_model: Dict[str, Any]) -> str:
         
         # For warehouse model format, everything is in "columns"
         all_columns = fact.get("columns", [])
-        measures = fact.get("measures") or [
-            c for c in all_columns
-            if not c.get("is_primary_key") and not c.get("is_foreign_key")
-        ]
         foreign_keys = fact.get("foreign_keys") or [
             c for c in all_columns
             if c.get("is_foreign_key")
@@ -126,42 +126,30 @@ def generate_ddl_from_edw(edw_model: Dict[str, Any]) -> str:
         lines.append(f"    {pk_col} SERIAL PRIMARY KEY,")
 
         # FK columns
+        fk_col_names = {fk.get("column_name") or fk.get("name") for fk in foreign_keys}
         for fk in foreign_keys:
             fk_col = fk.get("column_name") or fk.get("name")
             if fk_col and fk_col != pk_col:
                 lines.append(f"    {fk_col} INT,")
 
-        # Measures
-        fk_col_names = {fk.get("column_name") or fk.get("name") for fk in foreign_keys}
-        for m in measures:
-            if isinstance(m, dict):
-                m_name = m.get("name")
-                m_type = _map_sql_type(m.get("type") or m.get("data_type", "numeric"))
-                is_pk = m.get("is_primary_key", False)
-            else:
-                m_name = str(m)
-                m_type = "NUMERIC(18, 2)"
-                is_pk = False
-
-            if m_name and m_name != pk_col and not is_pk and m_name not in fk_col_names:  #  add this check
-                lines.append(f"    {m_name} {m_type},")
+        other_columns = [c for c in all_columns if not c.get("is_primary_key") and not c.get("is_foreign_key")]
+        for col in other_columns:
+            if isinstance(col, dict):
+                col_name = col.get("name")
+                col_type = _map_sql_type(col.get("type") or col.get("data_type", "text"))
+                if not col.get("type") and not col.get("data_type") and fact.get("measures") and col_name in fact.get("measures"):
+                    col_type = "NUMERIC(18, 2)"
+                lines.append(f"    {col_name} {col_type},")
 
         lines.append("    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,")
 
-        # FK constraints
         for fk in foreign_keys:
             fk_col = fk.get("column_name") or fk.get("name")
             raw_ref = fk.get("references_table") or fk.get("references") or ""
-            # Strip column suffix if present (e.g. "Branch.sol_id" to "Branch")
-            raw_ref_clean = raw_ref.split(".")[0] if "." in raw_ref else raw_ref
-            ref_tbl = _resolve_ref_table(raw_ref_clean, dimensions, facts)
+            ref_tbl = _resolve_ref_table(raw_ref.split(".")[0], dimensions, facts)
             ref_col = fk.get("references_column", "id")
-            clean_tbl = table_name.split(".")[-1]
             if fk_col and ref_tbl:
-                lines.append(
-                    f"    CONSTRAINT fk_{clean_tbl}_{fk_col} "
-                    f"FOREIGN KEY ({fk_col}) REFERENCES {ref_tbl}({ref_col}),"
-                )
+                lines.append(f"    CONSTRAINT fk_{table_name.split('.')[-1]}_{fk_col} FOREIGN KEY ({fk_col}) REFERENCES {ref_tbl}({ref_col}),")
 
         lines[-1] = lines[-1].rstrip(",")
         lines.append(");")
@@ -170,10 +158,13 @@ def generate_ddl_from_edw(edw_model: Dict[str, Any]) -> str:
     return "\n\n".join(ddl_statements)
 
 def save_ddl(sql_content: str, output_path: str = "output/generated_schema.sql") -> str:
+    """Save the generated DDL string to a file.
+
+    The function resolves the path relative to the repository root (the DM-agent directory),
+    creates any missing parent directories, writes the content, and returns the absolute file path.
     """
-    Saves the generated DDL string directly to a file on disk (Fix 4).
-    """
-    path = Path(output_path)
+    repo_root = Path(__file__).resolve().parents[1]
+    path = (repo_root / output_path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(sql_content, encoding="utf-8")
-    return str(path.resolve())
+    return str(path)

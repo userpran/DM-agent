@@ -1,7 +1,7 @@
 # From project root
 #streamlit run app.py  
 import streamlit as st
-from streamlit_mermaid import st_mermaid
+# import streamlit_mermaid removed – using native HTML rendering
 import requests
 
 API_BASE_URL = "http://127.0.0.1:8000"
@@ -91,11 +91,21 @@ if "pipeline_result" in st.session_state:
         
         if er_path:
             try:
+                # Read the Mermaid file, normalize line endings
                 with open(er_path, "r", encoding="utf-8") as f:
-                    mermaid_diagram_str = f.read()
+                    mermaid_raw = f.read()
+                mermaid_diagram_str = mermaid_raw.replace("\r", "")
+                # Show raw Mermaid source for reference
                 st.code(mermaid_diagram_str, language="mermaid")
                 st.markdown("#### Diagram Render Preview")
-                st_mermaid(mermaid_diagram_str)
+                # Render using Mermaid.js via an HTML iframe component
+                try:
+                    from er_diagram.utils import render_mermaid_html
+                    html = render_mermaid_html(mermaid_diagram_str)
+                    st.components.v1.html(html, height=800, scrolling=True)
+                except Exception as render_err:
+                    st.warning(f"Mermaid rendering failed: {render_err}")
+                    st.caption("You may need to install the `streamlit-mermaid` package or check the HTML renderer.")
             except FileNotFoundError:
                 st.warning(f"Mermaid file not found at: {er_path}")
         else:

@@ -51,8 +51,8 @@ logger = get_logger(__name__)
 # ---------------------------------------------------------------------------
 
 #DEFAULT_MODEL        = "meta-llama/llama-4-scout-17b-16e-instruct"  # 30K TPM free tier, 128K ctx
-DEFAULT_MODEL        = "llama-3.1-8b-instant"
-FALLBACK_MODEL       = "llama-3.1-8b-instant"
+DEFAULT_MODEL        = "openai/gpt-oss-20b"
+FALLBACK_MODEL       = "openai/gpt-oss-20b"
 DEFAULT_TEMPERATURE  = 0.0      # deterministic JSON output
 DEFAULT_MAX_TOKENS   = 4096     # raised from 2048; llama-4-scout supports up to 8192
 DEFAULT_TIMEOUT_SEC  = 60       # seconds per LLM call (raised: large prompts need headroom)

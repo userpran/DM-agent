@@ -145,8 +145,8 @@ def _render_entity_block(
     safe_name = _sanitise(name)
     lines: List[str] = []
     if prefix:
-        lines.append(f"    %% {prefix}: {name}")
-    lines.append(f"    {safe_name}" + " {")
+        lines.append(f"%% {prefix}: {name}")
+    lines.append(f"{safe_name}" + " {")
     for col in columns:
         lines.append(_render_column(col, measures))
     lines.append("    }")
@@ -180,9 +180,8 @@ def _render_relationship(
 
     if confidence < LOW_CONFIDENCE_THRESHOLD:
         lines.append(
-            f"    %% LOW CONFIDENCE ({confidence:.2f}) — treat as provisional"
+            f"%% LOW CONFIDENCE ({confidence:.2f}) — treat as provisional"
         )
-
     lines.append(f"    {from_safe} {cardinality} {to_safe} : \"{label}\"")
     return lines
 
@@ -213,14 +212,14 @@ def render(
         confidence_map = {}
 
     lines: List[str] = [
-        "%%{init: {'theme': 'default'}}%%",
+        "%%{init: {\"theme\":\"default\"}}%%",
         "erDiagram",
         "",
     ]
 
     # ── Dimensions ──────────────────────────────────────────────────────────
     if model.dimensions:
-        lines.append("    %% ── DIMENSIONS ─────────────────────────────")
+        lines.append("%% ── DIMENSIONS ─────────────────────────────")
         for dim in sorted(model.dimensions, key=lambda d: d.name):
             lines.extend(
                 _render_entity_block(
@@ -234,7 +233,7 @@ def render(
 
     # ── Fact tables ─────────────────────────────────────────────────────────
     if model.facts:
-        lines.append("    %% ── FACT TABLES ─────────────────────────────")
+        lines.append("%% ── FACT TABLES ─────────────────────────────")
         for fact in sorted(model.facts, key=lambda f: f.name):
             lines.extend(
                 _render_entity_block(
@@ -248,7 +247,7 @@ def render(
 
     # ── Relationships ────────────────────────────────────────────────────────
     if model.relationships:
-        lines.append("    %% ── RELATIONSHIPS ───────────────────────────")
+        lines.append("%% ── RELATIONSHIPS ───────────────────────────")
         for rel in model.relationships:
             # Look up confidence; default to 1.0 (high — rendered normally)
             join_col = _normalise_via(rel.join_column)

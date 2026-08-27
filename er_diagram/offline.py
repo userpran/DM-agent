@@ -34,6 +34,7 @@ from edw_generator.models import (
     WarehouseModel,
 )
 from er_diagram.er_generator import ERDiagramResult, generate_er_diagram
+from edw_generator.edw_generator import build_warehouse_model, supplement_warehouse_relationships
 
 logger = logging.getLogger(__name__)
 
@@ -139,9 +140,14 @@ def render_from_json(
 
     # Reconstruct WarehouseModel
     wm_dict = data.get("warehouse_model")
+    fallback_relationships = data.get("relationships", [])
     if wm_dict:
         try:
             warehouse_model = _reconstruct_warehouse_model(wm_dict)
+            supplement_warehouse_relationships(
+                warehouse_model,
+                fallback_relationships=fallback_relationships,
+            )
         except Exception as exc:  # pylint: disable=broad-except
             logger.error(f"[offline] WarehouseModel reconstruction failed: {exc}")
             return ERDiagramResult(
@@ -161,8 +167,10 @@ def render_from_json(
                 error="'warehouse_model' and 'canonical_schema' keys not found in JSON.",
             )
         try:
-            from edw_generator import build_warehouse_model
-            warehouse_model = build_warehouse_model(canonical_schema)
+            warehouse_model = build_warehouse_model(
+                canonical_schema,
+                fallback_relationships=fallback_relationships,
+            )
         except Exception as exc:  # pylint: disable=broad-except
             logger.error(f"[offline] Failed to build WarehouseModel from canonical_schema: {exc}")
             return ERDiagramResult(

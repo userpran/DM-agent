@@ -466,7 +466,8 @@ def _run_edw_stage(
             return None
 
         warehouse_model = build_warehouse_model(
-            canonical_schema
+            canonical_schema,
+            fallback_relationships=ai_output.get("relationships"),
         )
         
         warehouse_model_dict = asdict(
@@ -807,10 +808,39 @@ def run_full_workflow(
         run_id=run_id,
         inter_dir=inter_dir,
     )
+    # ---------------------------------------------------------------------------
+    # Fallback: if AI processing failed to produce a canonical schema, synthesize a
+    # minimal schema from profiling outputs so that EDW and DDL stages can proceed.
+    # ---------------------------------------------------------------------------
+    if not ai_output.get("canonical_schema"):
+        logger.warning(
+            "AI pipeline did not produce a canonical schema – falling back to a simple generated schema."
+        )
+        fallback_dimensions = []
+        for po in all_profiling_outputs:
+            tbl_name = po.get("table_name") or po.get("source_file", "unknown")
+            cols = []
+            for col in po.get("column_profiles", []):
+                col_name = col.get("name")
+                col_type = col.get("inferred_type", "string")
+                cols.append({"name": col_name, "type": col_type})
+            fallback_dimensions.append({"name": tbl_name, "attributes": cols})
+        ai_output["canonical_schema"] = {
+            "dimensions": fallback_dimensions,
+            "facts": [],
+            "relationships": [],
+        }
+        # Mark status as partial to reflect degraded output.
+        if ai_output.get("status") != "success":
+            ai_output["status"] = "partial"
+        else:
+            ai_output["status"] = "partial"
+    
     
     # =========================================================================
     # STAGE 5 — EDW MODEL GENERATION
     # =========================================================================
+    # Call EDW generation without the unsupported 'parsed_schemas' argument.
     warehouse_model = _run_edw_stage(
         ai_output=ai_output,
         tracer=tracer,
@@ -911,7 +941,7 @@ def run_full_workflow(
         "mapping_metadata":  all_mapping_metadata if all_mapping_metadata else None,
         "schema_matches":    schema_matches,
         "ai_output":         ai_output,
-        "warehouse_model":   warehouse_model,
+        "warehouse_model":   asdict(warehouse_model) if warehouse_model is not None else None,
         "ddl_path": str(_REPO_ROOT / "output" / "ddl" / f"generated_edw_schema_{run_id}.sql"),
         "er_diagram": {
             "mmd_path":          str(er_result.mmd_path)     if er_result and er_result.mmd_path     else None,
